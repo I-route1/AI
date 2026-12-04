@@ -45,7 +45,7 @@ class OCRRecognizer:
     def __init__(self, ckpt_path: Path = DEFAULT_CKPT, device: str | None = None, trim: bool = False):
         self.trim = trim
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+        ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=True)
         self.chars = ckpt["chars"]
         self.idx2char = {i + 1: c for i, c in enumerate(self.chars)}  # 0은 blank
 
@@ -53,8 +53,12 @@ class OCRRecognizer:
         self.model.load_state_dict(ckpt["model"])
         self.model.eval()
 
-    def _preprocess(self, img: Image.Image) -> torch.Tensor:
-        img = trim_to_ink(img) if self.trim else img.convert("L")
+    def _preprocess(self, img: Image.Image) -> torch.Tensor | None:
+        gray = img.convert("L")
+        minimum, maximum = gray.getextrema()
+        if minimum == maximum:
+            return None
+        img = trim_to_ink(gray) if self.trim else gray
         new_w = max(1, round(img.width * TARGET_HEIGHT / img.height))
         img = img.resize((new_w, TARGET_HEIGHT), Image.BILINEAR)
         arr = np.asarray(img, dtype=np.float32) / 255.0
@@ -62,9 +66,14 @@ class OCRRecognizer:
 
     @torch.no_grad()
     def recognize(self, img: Image.Image | Path | str) -> str:
-        if not isinstance(img, Image.Image):
-            img = Image.open(img)
-        tensor = self._preprocess(img).unsqueeze(0).to(self.device)  # (1,1,H,W)
+        if isinstance(img, Image.Image):
+            tensor = self._preprocess(img)
+        else:
+            with Image.open(img) as source:
+                tensor = self._preprocess(source)
+        if tensor is None:
+            return ""
+        tensor = tensor.unsqueeze(0).to(self.device)  # (1,1,H,W)
         out = self.model(tensor)  # (T,1,C)
         log_probs = out.log_softmax(2)
         input_length = torch.tensor([out.shape[0]])
@@ -73,11 +82,18 @@ class OCRRecognizer:
     @torch.no_grad()
     def recognize_batch(self, imgs: list[Image.Image]) -> list[str]:
         """가변폭 이미지들을 배치 패딩해서 한 번에 추론."""
-        tensors = [self._preprocess(im) for im in imgs]
-        max_w = max(t.shape[2] for t in tensors)
-        batch = torch.zeros(len(tensors), 1, TARGET_HEIGHT, max_w)
+        results = [""] * len(imgs)
+        inputs = []
+        for index, image in enumerate(imgs):
+            tensor = self._preprocess(image)
+            if tensor is not None:
+                inputs.append((index, tensor))
+        if not inputs:
+            return results
+        max_w = max(tensor.shape[2] for _, tensor in inputs)
+        batch = torch.zeros(len(inputs), 1, TARGET_HEIGHT, max_w)
         widths = []
-        for i, t in enumerate(tensors):
+        for i, (_, t) in enumerate(inputs):
             batch[i, :, :, :t.shape[2]] = t
             widths.append(t.shape[2])
         batch = batch.to(self.device)
@@ -85,4 +101,7 @@ class OCRRecognizer:
         out = self.model(batch)  # (T,B,C)
         log_probs = out.log_softmax(2)
         input_lengths = torch.tensor([CRNN.output_length(w) for w in widths])
-        return greedy_decode(log_probs.cpu(), input_lengths, self.idx2char)
+        decoded = greedy_decode(log_probs.cpu(), input_lengths, self.idx2char)
+        for (index, _), text in zip(inputs, decoded):
+            results[index] = text
+        return results
